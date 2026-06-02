@@ -50,8 +50,7 @@ def detect_os_vendor_from_wazuh_doc(doc: Dict[str, Any]) -> Dict[str, Any]:
         "windows": {"vendor_key": "windows", "vendor_name": "Microsoft Windows", "package_family": "windows", "reason": "host.os.platform matched windows"},
     }
 
-    # As requested by user, we only fully support ubuntu, centos, windows for now
-    supported_vendors = {"ubuntu", "centos", "windows"}
+    supported_vendors = {"ubuntu", "centos", "windows", "debian"}
 
     if platform in platform_map:
         result = platform_map[platform].copy()
@@ -70,9 +69,10 @@ def detect_os_vendor_from_wazuh_doc(doc: Dict[str, Any]) -> Dict[str, Any]:
         return result
 
     fallback_patterns = [
-        (r"\bubuntu\b", "ubuntu", "Canonical Ubuntu", "deb"),
-        (r"\bcentos\b", "centos", "CentOS / CentOS Stream", "rpm"),
-        (r"\bwindows\b", "windows", "Microsoft Windows", "windows"),
+        (r"\bubuntu\b",  "ubuntu",  "Canonical Ubuntu",    "deb"),
+        (r"\bdebian\b",  "debian",  "Debian",              "deb"),
+        (r"\bcentos\b",  "centos",  "CentOS / CentOS Stream", "rpm"),
+        (r"\bwindows\b", "windows", "Microsoft Windows",   "windows"),
     ]
 
     for pattern, vendor_key, vendor_name, pkg_family in fallback_patterns:

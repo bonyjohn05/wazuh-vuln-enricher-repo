@@ -13,6 +13,11 @@ providers:
     enabled: true
     osv_api_url: "https://api.osv.dev/v1/vulns/"
     cve_page_base: "https://ubuntu.com/security/"
+  debian:
+    enabled: true
+    tracker_api_url: "https://security-tracker.debian.org/tracker/source-package"
+    osv_api_url: "https://api.osv.dev/v1"
+    cve_page_base: "https://security-tracker.debian.org/tracker/"
   centos:
     enabled: true
   windows:

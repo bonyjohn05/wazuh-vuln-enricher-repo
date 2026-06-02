@@ -3,6 +3,7 @@ from typing import Any, Dict, Callable
 from .ubuntu import enrich_ubuntu
 from .centos import enrich_centos
 from .windows import enrich_windows
+from .debian import enrich_debian
 
 def base_enrichment(doc: Dict[str, Any], enricher_version: str) -> Dict[str, Any]:
     from datetime import datetime, timezone
@@ -49,5 +50,6 @@ def get_provider_function(vendor_key: str) -> Callable:
         "ubuntu": enrich_ubuntu,
         "centos": enrich_centos,
         "windows": enrich_windows,
+        "debian": enrich_debian,
     }
     return providers.get(vendor_key)
