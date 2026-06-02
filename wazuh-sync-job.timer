@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Wazuh Vulnerability Enrichment Sync Job Hourly
+
+[Timer]
+# Run at the top of every hour
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target

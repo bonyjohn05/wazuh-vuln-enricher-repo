@@ -1,0 +1,6 @@
+Flask==3.0.3
+requests==2.32.3
+PyYAML==6.0.2
+python-debian==0.1.49
+gunicorn==22.0.0
+rpm-vercmp==0.1.2

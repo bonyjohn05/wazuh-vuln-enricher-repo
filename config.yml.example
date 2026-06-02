@@ -1,0 +1,24 @@
+opensearch:
+  url: "https://localhost:9200"
+  username: "admin"
+  password: "admin"
+  verify_ssl: false
+  timeout: 20
+
+enricher:
+  version: "1.0.0"
+
+providers:
+  ubuntu:
+    enabled: true
+    osv_api_url: "https://api.osv.dev/v1/vulns/"
+    cve_page_base: "https://ubuntu.com/security/"
+  centos:
+    enabled: true
+  windows:
+    enabled: true
+    msrc_api_base: "https://api.msrc.microsoft.com/cvrf/v2.0/"
+
+logging:
+  file: "/opt/wazuh-vuln-enricher/logs/sync_job.log"
+  level: "INFO"

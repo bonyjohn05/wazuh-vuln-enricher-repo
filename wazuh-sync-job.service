@@ -1,0 +1,12 @@
+[Unit]
+Description=Wazuh Vulnerability Enrichment Sync Job
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=/opt/wazuh-vuln-enricher
+ExecStart=/opt/wazuh-vuln-enricher/venv/bin/python3 /opt/wazuh-vuln-enricher/sync_job.py
+StandardOutput=append:/opt/wazuh-vuln-enricher/logs/sync_job.log
+StandardError=append:/opt/wazuh-vuln-enricher/logs/sync_job.log
