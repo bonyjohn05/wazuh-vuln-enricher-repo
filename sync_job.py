@@ -3,29 +3,72 @@ import json
 import time
 import sqlite3
 import logging
+import warnings
 import requests
+import yaml
 from datetime import datetime, timezone
 from typing import Any, Dict, List
+
+# Suppress the urllib3/chardet version mismatch warning – cosmetic only.
+warnings.filterwarnings(
+    "ignore",
+    message="urllib3.*doesn't match a supported version",
+    category=Warning,
+)
 
 # Reuse existing detection logic
 from vendor_detection import detect_os_vendor_from_wazuh_doc
 from providers import base_enrichment, get_provider_function
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(message)s",
-    handlers=[logging.StreamHandler()]
-)
+CONFIG_PATH = os.environ.get("ENRICHER_CONFIG", "/opt/wazuh-vuln-enricher/config.yml")
 
-# OpenSearch Configuration
-OS_URL = "https://localhost:9200"
-OS_USER = "admin"
-OS_PASS = "admin"  # You may need to change this if your password differs
-OS_VERIFY_SSL = False
+def load_config(path: str = CONFIG_PATH) -> Dict[str, Any]:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return yaml.safe_load(f) or {}
+    except FileNotFoundError:
+        logging.warning("Config file not found at %s – using defaults", path)
+    except Exception:
+        logging.exception("Failed to load config from %s – using defaults", path)
+    return {}
+
+# Load once at startup; process_pending() reuses it instead of re-loading.
+CONFIG = load_config()
+
+def _os_cfg() -> Dict[str, Any]:
+    return CONFIG.get("opensearch", {})
+
+# OpenSearch connection parameters – config.yml > env var > built-in default.
+def _os_url()        -> str:  return _os_cfg().get("url",        os.environ.get("OS_URL",  "https://localhost:9200"))
+def _os_user()       -> str:  return _os_cfg().get("username",   os.environ.get("OS_USER", "admin"))
+def _os_pass()       -> str:  return _os_cfg().get("password",   os.environ.get("OS_PASS", ""))
+def _os_verify_ssl() -> bool: return bool(_os_cfg().get("verify_ssl", False))
+def _os_timeout()    -> int:  return int(_os_cfg().get("timeout", 30))
+
 WAZUH_INDEX_PATTERN = "wazuh-states-vulnerabilities-*"
-ENRICHED_INDEX = "wazuh-enriched-vulnerabilities"
+ENRICHED_INDEX      = "wazuh-enriched-vulnerabilities"
 
-DB_PATH = "/opt/wazuh-vuln-enricher/enrichment.db"
+DB_PATH = os.environ.get("ENRICHER_DB", "/opt/wazuh-vuln-enricher/enrichment.db")
+
+def _configure_logging():
+    log_cfg   = CONFIG.get("logging", {})
+    log_level = getattr(logging, str(log_cfg.get("level", "INFO")).upper(), logging.INFO)
+    handlers: list = [logging.StreamHandler()]
+    log_file  = log_cfg.get("file")
+    if log_file:
+        try:
+            os.makedirs(os.path.dirname(log_file), exist_ok=True)
+            handlers.append(logging.FileHandler(log_file))
+        except Exception as exc:
+            print(f"Warning: could not open log file {log_file}: {exc}")
+    logging.basicConfig(
+        level=log_level,
+        format="%(asctime)s %(levelname)s %(message)s",
+        handlers=handlers,
+    )
+
+_configure_logging()
+
 
 def init_db():
     conn = sqlite3.connect(DB_PATH)
@@ -44,16 +87,16 @@ def init_db():
     return conn
 
 def os_request(method, endpoint, json_data=None, params=None):
-    url = f"{OS_URL}/{endpoint.lstrip('/')}"
+    url = f"{_os_url()}/{endpoint.lstrip('/')}"
     try:
         r = requests.request(
             method,
             url,
-            auth=(OS_USER, OS_PASS),
+            auth=(_os_user(), _os_pass()),
             json=json_data,
             params=params,
-            verify=OS_VERIFY_SSL,
-            timeout=30
+            verify=_os_verify_ssl(),
+            timeout=_os_timeout(),
         )
         if r.status_code not in (200, 201) and not (method == 'DELETE' and r.status_code == 404):
             logging.warning("OpenSearch %s %s returned %s: %s", method, endpoint, r.status_code, r.text[:200])
@@ -99,17 +142,14 @@ def fetch_wazuh_vulnerabilities(conn, sync_start_time):
             row = c.fetchone()
             
             if row:
-                # Existing vulnerability, just update last_seen_at
                 c.execute("UPDATE vulnerabilities SET last_seen_at = ? WHERE id = ?", (sync_start_time, doc_id))
             else:
-                # New vulnerability
                 c.execute(
                     "INSERT INTO vulnerabilities (id, doc, status, last_seen_at, created_at) VALUES (?, ?, ?, ?, ?)",
                     (doc_id, json.dumps(doc_source), "pending", sync_start_time, sync_start_time)
                 )
         conn.commit()
         
-        # Get next batch
         r = os_request('POST', "_search/scroll", json_data={"scroll": "5m", "scroll_id": scroll_id})
         if not r or r.status_code != 200:
             break
@@ -119,7 +159,6 @@ def fetch_wazuh_vulnerabilities(conn, sync_start_time):
 
     logging.info("Fetched a total of %d active vulnerabilities.", total_fetched)
 
-    # Clean up scroll
     if scroll_id:
         os_request('DELETE', "_search/scroll", json_data={"scroll_id": scroll_id})
 
@@ -153,57 +192,55 @@ def ensure_enriched_index():
         os_request('PUT', ENRICHED_INDEX, json_data=mapping)
 
 def construct_clean_doc(wazuh_doc, enrichment_data):
-    # Map the nested Wazuh JSON into a flattened, professional structure
-    agent = wazuh_doc.get("agent", {})
+    agent   = wazuh_doc.get("agent", {})
     host_os = wazuh_doc.get("host", {}).get("os", {})
-    pkg = wazuh_doc.get("package", {})
-    vuln = wazuh_doc.get("vulnerability", {})
+    pkg     = wazuh_doc.get("package", {})
+    vuln    = wazuh_doc.get("vulnerability", {})
 
-    clean = {
-        "agent_id": agent.get("id"),
-        "agent_name": agent.get("name"),
-        "os_name": host_os.get("full", host_os.get("name")),
-        "os_platform": host_os.get("platform"),
-        "os_version": host_os.get("version"),
-        "cve_id": vuln.get("id"),
-        "cve_severity": vuln.get("severity"),
-        "cve_score": vuln.get("score", {}).get("base"),
-        "cve_published_at": vuln.get("published_at"),
-        "wazuh_cti_reference": vuln.get("scanner", {}).get("reference"),
-        "vendor_cve_reference": enrichment_data.get("vendor_reference"),
-        "package_name": pkg.get("name"),
-        "package_version": pkg.get("version"),
-        "package_architecture": pkg.get("architecture"),
+    return {
+        "agent_id":                  agent.get("id"),
+        "agent_name":                agent.get("name"),
+        "os_name":                   host_os.get("full", host_os.get("name")),
+        "os_platform":               host_os.get("platform"),
+        "os_version":                host_os.get("version"),
+        "cve_id":                    vuln.get("id"),
+        "cve_severity":              vuln.get("severity"),
+        "cve_score":                 vuln.get("score", {}).get("base"),
+        "cve_published_at":          vuln.get("published_at"),
+        "wazuh_cti_reference":       vuln.get("scanner", {}).get("reference"),
+        "vendor_cve_reference":      enrichment_data.get("vendor_reference"),
+        "package_name":              pkg.get("name"),
+        "package_version":           pkg.get("version"),
+        "package_architecture":      pkg.get("architecture"),
         "vulnerability_description": vuln.get("description"),
-        "vulnerability_reference": vuln.get("reference"),
-        "enrichment": enrichment_data
+        "vulnerability_reference":   vuln.get("reference"),
+        "enrichment":                enrichment_data,
     }
-    return clean
 
-def enrich_document(doc: Dict[str, Any], config: Dict[str, Any]) -> Dict[str, Any]:
+def enrich_document(doc: Dict[str, Any]) -> Dict[str, Any]:
     vendor_info = detect_os_vendor_from_wazuh_doc(doc)
-    vendor_key = vendor_info.get("vendor_key")
+    vendor_key  = vendor_info.get("vendor_key")
 
-    enricher_version = config.get("enricher", {}).get("version", "1.0.0")
+    enricher_version = CONFIG.get("enricher", {}).get("version", "1.0.0")
     b_enrichment = base_enrichment(doc, enricher_version)
 
     if not vendor_info.get("supported"):
         b_enrichment.update({
-            "fix_available": False,
-            "status": "unsupported_os",
-            "error": f"Unsupported or undetermined OS: {vendor_info.get('vendor_name')}",
+            "fix_available":      False,
+            "status":             "unsupported_os",
+            "error":              f"Unsupported or undetermined OS: {vendor_info.get('vendor_name')}",
             "recommended_action": "manual_review",
         })
         return b_enrichment
 
     provider_func = get_provider_function(vendor_key)
     if provider_func:
-        return provider_func(doc, b_enrichment, config)
-    
+        return provider_func(doc, b_enrichment, CONFIG)
+
     b_enrichment.update({
-        "fix_available": False,
-        "status": "provider_not_implemented",
-        "error": f"Provider for {vendor_key} is not yet implemented",
+        "fix_available":      False,
+        "status":             "provider_not_implemented",
+        "error":              f"Provider for {vendor_key} is not yet implemented",
         "recommended_action": "manual_review",
     })
     return b_enrichment
@@ -218,40 +255,27 @@ def process_pending(conn):
         return
 
     logging.info("Enriching %d pending vulnerabilities...", len(rows))
-    
     ensure_enriched_index()
-    
-    # Load config for enricher version
-    import yaml
-    config = {}
-    try:
-        with open("/opt/wazuh-vuln-enricher/config.yml", "r", encoding="utf-8") as f:
-            config = yaml.safe_load(f)
-    except:
-        pass
     
     for row in rows:
         doc_id, doc_json = row
         wazuh_doc = json.loads(doc_json)
         
-        # Enrich
-        enrichment_data = enrich_document(wazuh_doc, config)
+        enrichment_data = enrich_document(wazuh_doc)
+        clean_doc       = construct_clean_doc(wazuh_doc, enrichment_data)
         
-        # Construct clean doc
-        clean_doc = construct_clean_doc(wazuh_doc, enrichment_data)
-        
-        # Save to OpenSearch
         r = os_request('PUT', f"{ENRICHED_INDEX}/_doc/{doc_id}", json_data=clean_doc)
         if r and r.status_code in (200, 201):
-            c.execute("UPDATE vulnerabilities SET enriched_doc = ?, status = 'enriched' WHERE id = ?",
-                      (json.dumps(clean_doc), doc_id))
+            c.execute(
+                "UPDATE vulnerabilities SET enriched_doc = ?, status = 'enriched' WHERE id = ?",
+                (json.dumps(clean_doc), doc_id)
+            )
             conn.commit()
         else:
             logging.error("Failed to push %s to OpenSearch", doc_id)
 
 def cleanup_resolved(conn, sync_start_time):
     c = conn.cursor()
-    # Any record where last_seen_at < sync_start_time means it was removed from Wazuh index
     c.execute("SELECT id FROM vulnerabilities WHERE last_seen_at < ?", (sync_start_time,))
     rows = c.fetchall()
     
@@ -263,10 +287,7 @@ def cleanup_resolved(conn, sync_start_time):
     
     for row in rows:
         doc_id = row[0]
-        # Remove from OpenSearch enriched index
         os_request('DELETE', f"{ENRICHED_INDEX}/_doc/{doc_id}")
-        
-        # Remove from SQLite
         c.execute("DELETE FROM vulnerabilities WHERE id = ?", (doc_id,))
         conn.commit()
 
@@ -276,13 +297,8 @@ def main():
     
     logging.info("--- Starting Vulnerability Sync Job ---")
     
-    # 1. Fetch current state from Wazuh index
     fetch_wazuh_vulnerabilities(conn, sync_start_time)
-    
-    # 2. Enrich and push new vulnerabilities
     process_pending(conn)
-    
-    # 3. Clean up resolved/removed vulnerabilities
     cleanup_resolved(conn, sync_start_time)
     
     logging.info("--- Sync Job Completed ---")
